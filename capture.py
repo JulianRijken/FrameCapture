@@ -138,6 +138,18 @@ def countdown(seconds: float) -> None:
     print("\rcapturing NOW" + " " * 40)
 
 
+def grab_frame(monitor: int = 0, region: tuple[int, int, int, int] | None = None,
+               timeout: float = 0.6) -> np.ndarray | None:
+    """Grab a single frame (used for region auto-find). Retries briefly since
+    the duplicator returns None until the screen next changes."""
+    cam = bettercam.create(output_idx=monitor, output_color="BGR")
+    end = time.perf_counter() + timeout
+    frame = cam.grab(region=region) if region else cam.grab()
+    while frame is None and time.perf_counter() < end:
+        frame = cam.grab(region=region) if region else cam.grab()
+    return frame.copy() if frame is not None else None
+
+
 def capture(
     monitor: int,
     seconds: float,

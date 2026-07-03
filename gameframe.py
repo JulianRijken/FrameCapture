@@ -77,6 +77,52 @@ def locate_marker(bgr: np.ndarray):
     return best
 
 
+def _find_br_corner(bgr: np.ndarray):
+    """Find the bottom-right corner registration mark drawn by FrameMarker.cs:
+    three equal squares in reversed order blue-green-red, left to right. Returns
+    (right, bottom) = the pixel just past the red square's bottom-right corner,
+    which is the Game view's bottom-right corner. None if not found."""
+    red, green, blue = _color_masks(bgr)
+    reds, greens, blues = _blocks(red), _blocks(green), _blocks(blue)
+    if not reds or not greens or not blues:
+        return None
+
+    best = None
+    for bx, by, bw, bh in blues:
+        tol = max(4.0, bw * 0.5)
+        gmatch = [g for g in greens
+                  if abs(g[0] - (bx + bw)) < tol and abs(g[1] - by) < tol and abs(g[2] - bw) < tol * 1.5]
+        if not gmatch:
+            continue
+        gx, gy, gw, gh = min(gmatch, key=lambda g: abs(g[0] - (bx + bw)))
+        rmatch = [r for r in reds
+                  if abs(r[0] - (gx + gw)) < tol and abs(r[1] - by) < tol and abs(r[2] - gw) < tol * 1.5]
+        if not rmatch:
+            continue
+        rx, ry, rw, rh = min(rmatch, key=lambda r: abs(r[0] - (gx + gw)))
+        right, bottom = rx + rw, max(by + bh, gy + gh, ry + rh)
+        # prefer the bottom-most, then right-most mark
+        if best is None or (bottom, right) > (best[1], best[0]):
+            best = (int(right), int(bottom))
+    return best
+
+
+def find_game_region(bgr: np.ndarray):
+    """Auto-detect the Game-view rectangle from the FrameMarker corner marks:
+    top-left from the RGB frame-counter anchor, bottom-right from the reversed
+    corner mark. Returns (left, top, right, bottom) in the frame's pixels, or
+    None if either mark is missing (e.g. the game isn't running the marker)."""
+    tl = locate_marker(bgr)
+    br = _find_br_corner(bgr)
+    if tl is None or br is None:
+        return None
+    left, top = int(tl[0]), int(tl[1])
+    right, bottom = br
+    if right - left < 16 or bottom - top < 16:
+        return None
+    return (left, top, right, bottom)
+
+
 def _patch_bgr(bgr: np.ndarray, cx: float, cy: float, s: float):
     """Mean BGR of the central ~40% of the square centered at (cx, cy)."""
     h, w = bgr.shape[:2]

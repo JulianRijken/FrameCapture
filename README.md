@@ -69,8 +69,15 @@ refreshes each frame stayed on screen:
 
 Capturing only your game window instead of the whole monitor makes frames much
 smaller — less RAM during capture, less disk, and faster analysis — and keeps
-editor chrome out of the diffs. In the app, use **capture area ▸ select
-region…** (your choice is remembered); from the CLI:
+editor chrome out of the diffs. In the app's **capture area** row:
+
+- **find region** — auto-detects the Unity Game view. With the game in Play
+  mode and the [marker](#tagging-game-frames-unity) enabled, the app grabs the
+  screen and reads the marker's two corner marks to derive the exact rectangle.
+- **select region…** — drag a box over any area manually.
+- **full monitor** — capture everything.
+
+Your choice is remembered between captures. From the CLI:
 
 ```
 .venv\Scripts\python capture.py --select                 # drag-select the area
@@ -123,7 +130,10 @@ game frame; the timeline dims the monitor repeats so you can see the cadence.
 
 The marker sits in the top-left corner — if it covers something you need, move
 it with the **Origin X / Origin Y** fields in Preferences ▸ Analysis; analysis
-locates it wherever it is.
+locates it wherever it is. A small matching mark is also drawn in the
+bottom-right corner; together they let the app's **find region** button
+auto-detect the Game-view rectangle (note: auto-find assumes the top-left
+marker is at the default origin 0,0).
 
 ## CLI workflow
 

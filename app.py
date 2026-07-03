@@ -108,8 +108,10 @@ class CaptureDialog(tk.Toplevel):
             row=rrow, column=1, sticky=tk.W, padx=(12, 0), pady=(8, 0))
         rbtns = tk.Frame(body, bg=BG)
         rbtns.grid(row=rrow + 1, column=1, sticky=tk.W, padx=(12, 0))
-        tk.Button(rbtns, text="select region…", command=self._select_region, bg="#3a3a3a",
+        tk.Button(rbtns, text="find region", command=self._find_region, bg="#39506b",
                   fg="#eee", relief=tk.FLAT, padx=8, pady=2).pack(side=tk.LEFT)
+        tk.Button(rbtns, text="select region…", command=self._select_region, bg="#3a3a3a",
+                  fg="#eee", relief=tk.FLAT, padx=8, pady=2).pack(side=tk.LEFT, padx=(6, 0))
         tk.Button(rbtns, text="full monitor", command=self._clear_region, bg="#3a3a3a",
                   fg="#eee", relief=tk.FLAT, padx=8, pady=2).pack(side=tk.LEFT, padx=(6, 0))
 
@@ -141,6 +143,11 @@ class CaptureDialog(tk.Toplevel):
         else:
             self.region_var.set("full monitor")
 
+    def _set_region(self, region):
+        self.region = region
+        self._update_region_label()
+        save_config({**load_config(), "region": list(region) if region else None})
+
     def _select_region(self):
         import region_select
         # hide the app + dialog so only the game/desktop shows under the overlay
@@ -155,12 +162,42 @@ class CaptureDialog(tk.Toplevel):
             self.lift()
             self.grab_set()
         if reg:
-            self.region = reg
-            self._update_region_label()
+            self._set_region(reg)
+
+    def _find_region(self):
+        import gameframe
+        try:
+            monitor = int(self.monitor_var.get())
+        except ValueError:
+            monitor = 0
+        # hide our windows so the grab sees the game, not the app
+        self.withdraw()
+        self.master.withdraw()
+        self.update()
+        time.sleep(0.35)  # let the compositor repaint without our windows
+        try:
+            frame = capture_mod.grab_frame(monitor)
+        finally:
+            self.master.deiconify()
+            self.deiconify()
+            self.lift()
+            self.grab_set()
+        if frame is None:
+            messagebox.showerror("find region", "Couldn't grab the screen.", parent=self)
+            return
+        region = gameframe.find_game_region(frame)
+        if region is None:
+            messagebox.showwarning(
+                "find region",
+                "Couldn't find the game marker on screen.\n\n"
+                "Make sure the Unity game is in Play mode with the frame marker enabled "
+                "(Edit ▸ Preferences ▸ Analysis) and the Game view fully visible, then try again.",
+                parent=self)
+            return
+        self._set_region(region)
 
     def _clear_region(self):
-        self.region = None
-        self._update_region_label()
+        self._set_region(None)
 
     def _start(self):
         try:

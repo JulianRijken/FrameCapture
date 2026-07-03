@@ -286,8 +286,12 @@ class Viewer:
             f"dropped   {s.get('dropped_frames', 0)}",
             f"held      {len(s['stalls'])}",
             f"repeats   {len(s['duplicates'])}",
-            f"tears     {len(s['tears'])}",
         ]
+        if s.get("tears_enabled"):
+            lines.append(f"tears     {len(s['tears'])}")
+        region = s.get("content_region")
+        if region and not s.get("content_region_full"):
+            lines.append(f"region    {region['w']}x{region['h']} @ {region['x']},{region['y']}")
         if self.marker_found:
             lines += [
                 "",
@@ -342,10 +346,13 @@ class Viewer:
 
         cx = (self.index + 0.5) * bar_w
         tl.create_line(cx, 0, cx, h, fill=CURSOR, width=1)
-        legend = (f"frame time (max {max_delta:.1f} ms) - "
-                  + ("green new game frame / dim = same game frame repeated"
-                     if dim_repeats
-                     else "green ok / red held frame / gray repeat / magenta tear"))
+        if dim_repeats:
+            desc = "green new game frame / dim = same game frame repeated"
+        else:
+            desc = "green ok / red held frame / gray repeat"
+            if self.metrics["summary"].get("tears_enabled"):
+                desc += " / magenta tear"
+        legend = f"frame time (max {max_delta:.1f} ms) - {desc}"
         tl.create_text(6, graph_top - 8, anchor=tk.W, fill="#888", font=("Consolas", 8), text=legend)
 
     def on_timeline_click(self, event):

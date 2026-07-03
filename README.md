@@ -137,20 +137,21 @@ Frames are held in RAM during capture (capped at ~4 GB, override with
 | click timeline | seek |
 
 The bottom timeline shows per-frame time as bars: **green** normal,
-**red** held frame (≥ 2 refreshes), **gray** repeat (pixel-identical),
-**magenta tick** suspected tear. The right panel shows per-frame metrics
-(delta ms, refreshes held, instantaneous fps, % pixels changed, luma) and
-session stats.
+**red** held frame (≥ 2 refreshes), **gray** repeat (pixel-identical). The
+right panel shows per-frame metrics (delta ms, refreshes held, instantaneous
+fps, % pixels changed, luma) and session stats. (Tear ticks appear only if the
+session was analysed with tear detection on — see below.)
 
 **3. Report / CSV** — headless analysis for sharing or plotting:
 
 ```
 .venv\Scripts\python analysis.py sessions\<name> --csv metrics.csv
+.venv\Scripts\python analysis.py sessions\<name> --tears   # opt-in tear detection
 ```
 
 Prints frame count, avg fps, the refresh reference, median/p95/max frame time,
-dropped-frame count, and the indices of every held frame, repeat, and tear
-suspect.
+dropped-frame count, the detected content region, and the indices of every held
+frame and repeat.
 
 ## What the flags mean
 
@@ -161,10 +162,17 @@ suspect.
 - **repeat** (`duplicate`) — the app presented an image pixel-identical to the
   previous distinct frame. Rare in event capture; a genuine re-present (e.g. a
   paused or fully static frame), not a capture artifact.
-- **tear** — heuristic: one contiguous horizontal band of the frame changed
-  while the rest still matches the previous frame, which is the signature of
-  a tear line. Only meaningful when capturing without vsync'd composition
-  (e.g. fullscreen exclusive); treat as a pointer to inspect, not proof.
+- **tear** — **off by default** (enable with `analysis.py --tears`). When on,
+  analysis first finds the **content region** (the rectangle where motion
+  actually happens, e.g. your Unity Game view on an otherwise static desktop)
+  and looks only there for a tear: a single changed band anchored to one edge
+  of the region. Off by default because it is inherently unreliable from a
+  screen capture — a partial update near a region edge is pixel-identical to a
+  real tear — and because DWM/editor capture is vsync'd and *cannot tear*, so
+  in the normal Unity-Editor workflow every "tear" would be a false positive.
+  Only enable it when capturing a genuinely tearing, non-vsync'd source
+  (fullscreen exclusive, or a capture card), and still treat it as a pointer to
+  inspect, not proof.
 
 ## Notes & limits
 
@@ -173,7 +181,10 @@ suspect.
   internal render timing, pair this with PresentMon or your engine profiler.
 - Windowed/borderless games go through DWM, which is vsync'd, so true tearing
   usually can't appear in captures of those.
-- Thresholds (`STALL_REFRESHES`, duplicate sensitivity, tear detection) are
+- The **content region** (where motion is) is auto-detected per session and
+  shown in the report/viewer; it's used to scope tear detection. Full-frame if
+  motion covers the whole capture.
+- Thresholds (`STALL_REFRESHES`, duplicate sensitivity, tear params) are
   constants at the top of `analysis.py` — tune them per game. After changing
   them, rerun with `--force` to refresh the cached `metrics.json`.
 - Sessions captured before the event-driven switch (mode `paced`) have real

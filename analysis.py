@@ -30,7 +30,7 @@ import numpy as np
 
 import gameframe
 
-METRICS_VERSION = 3
+METRICS_VERSION = 4
 
 DUPLICATE_DIFF_THRESHOLD = 0.02   # mean abs diff (0-255 scale) below this = pixel-identical frame
 PIXEL_CHANGE_THRESHOLD = 8        # per-pixel abs diff above this counts as "changed"
@@ -70,11 +70,60 @@ def load_frame(session_dir: Path, index: int) -> np.ndarray:
     return frame
 
 
+REGION_SAMPLE = 60        # frames sampled to estimate the content region
+REGION_ROW_FRACTION = 0.1  # a row/col counts as active if it changed in >=10% of samples
+
+
+def estimate_content_region(session_dir: Path, n: int, width: int, height: int) -> dict:
+    """Find the rectangle that actually contains moving content (e.g. the Unity
+    Game view sitting on an otherwise static desktop). We sample frames across
+    the session, mark rows/columns that change, and take their bounding box.
+
+    Scoping tear detection to this region is what stops a full-monitor capture
+    of a windowed game from reading every game update as a tear: within the
+    region a full update changes *all* rows (not a partial band). Falls back to
+    the whole frame when nothing clearly stands out."""
+    full = {"x": 0, "y": 0, "w": width, "h": height}
+    if n < 2:
+        return full
+
+    idxs = sorted(set(np.linspace(0, n - 1, min(REGION_SAMPLE, n)).astype(int).tolist()))
+    row_active = np.zeros(height, dtype=np.int32)
+    col_active = np.zeros(width, dtype=np.int32)
+    pairs = 0
+    prev = None
+    for i in idxs:
+        cur = load_frame(session_dir, i).astype(np.int16)
+        if prev is not None:
+            changed = np.abs(cur - prev).max(axis=2) > PIXEL_CHANGE_THRESHOLD
+            row_active += changed.any(axis=1)
+            col_active += changed.any(axis=0)
+            pairs += 1
+        prev = cur
+    if pairs == 0:
+        return full
+
+    thresh = max(1, int(pairs * REGION_ROW_FRACTION))
+    rows = np.flatnonzero(row_active >= thresh)
+    cols = np.flatnonzero(col_active >= thresh)
+    if rows.size == 0 or cols.size == 0:
+        return full
+    return {
+        "x": int(cols[0]),
+        "y": int(rows[0]),
+        "w": int(cols[-1] - cols[0] + 1),
+        "h": int(rows[-1] - rows[0] + 1),
+    }
+
+
 def _detect_tear(row_diff: np.ndarray) -> bool:
-    """A tear shows up as one contiguous horizontal band of change whose
-    boundary is a clean step - the rest of the frame still matches the
-    previous one. Heuristic: smooth the per-row change mask and require a
-    single contiguous changed block covering a partial (not full) height."""
+    """A tear splits the frame at one horizontal line: above the line is the
+    new game frame, below is the previous one (or vice versa). Scoped to the
+    content region, its signature is a single contiguous changed band that is
+    *anchored to exactly one edge* of the region - the tear line is the other
+    boundary. This edge test is what separates a real tear from ordinary
+    partial motion (e.g. a sprite moving through the middle of the view, whose
+    changed band floats between two unchanged margins and touches no edge)."""
     changed = (row_diff > TEAR_ROW_DIFF).astype(np.float32)
     kernel = np.ones(9, dtype=np.float32) / 9.0
     smooth = np.convolve(changed, kernel, mode="same") > 0.5
@@ -82,15 +131,23 @@ def _detect_tear(row_diff: np.ndarray) -> bool:
     if not (TEAR_MIN_FRACTION < frac < TEAR_MAX_FRACTION):
         return False
     transitions = np.count_nonzero(np.diff(smooth.astype(np.int8)))
-    return bool(transitions <= 2)  # plain bool: np.bool_ is not JSON serializable
+    edge_anchored = bool(smooth[0]) != bool(smooth[-1])  # exactly one edge changed
+    # plain bool: np.bool_ is not JSON serializable
+    return bool(transitions <= 2 and edge_anchored)
 
 
-def compute_metrics(session_dir: Path, force: bool = False, progress=None) -> dict:
+def compute_metrics(session_dir: Path, force: bool = False, progress=None,
+                    detect_tears: bool = False) -> dict:
+    """detect_tears is opt-in: screen-captured tear detection is inherently
+    ambiguous (a partial update near a region edge is pixel-identical to a
+    real tear), and DWM/editor capture is vsync'd so it can't tear at all. Off
+    by default; enable only when capturing a genuinely tearing source."""
     session_dir = Path(session_dir)
     cache_path = session_dir / "metrics.json"
     if cache_path.exists() and not force:
         cached = json.loads(cache_path.read_text())
-        if cached.get("version") == METRICS_VERSION:
+        if cached.get("version") == METRICS_VERSION and \
+                cached["summary"].get("tears_enabled", False) == detect_tears:
             return cached
 
     meta = load_meta(session_dir)
@@ -99,6 +156,11 @@ def compute_metrics(session_dir: Path, force: bool = False, progress=None) -> di
     t0 = stamps[0]
     refresh_hz = resolve_refresh_hz(meta, stamps)
     refresh_ms = 1000.0 / refresh_hz if refresh_hz > 0 else 0.0
+
+    # Where the moving content actually is; tear detection is scoped to it.
+    region = estimate_content_region(session_dir, n, meta["width"], meta["height"])
+    rx, ry, rw, rh = region["x"], region["y"], region["w"], region["h"]
+    tear_ok = detect_tears and rh >= 30  # too thin a region can't hold a tear band
 
     frames_out = []
     prev = None
@@ -145,8 +207,11 @@ def compute_metrics(session_dir: Path, force: bool = False, progress=None) -> di
             entry["diff_mean"] = float(diff.mean())
             entry["pct_changed"] = float((diff.max(axis=2) > PIXEL_CHANGE_THRESHOLD).mean() * 100.0)
             entry["duplicate"] = entry["diff_mean"] < DUPLICATE_DIFF_THRESHOLD
-            if not entry["duplicate"]:
-                entry["tear"] = _detect_tear(diff.mean(axis=(1, 2)))
+            if not entry["duplicate"] and tear_ok:
+                # per-row change profile within the content region only, so a
+                # full game-view update spans all rows (not a partial tear band)
+                sub = diff[ry:ry + rh, rx:rx + rw]
+                entry["tear"] = _detect_tear(sub.mean(axis=(1, 2)))
         frames_out.append(entry)
         prev = cur
         if progress:
@@ -182,6 +247,9 @@ def compute_metrics(session_dir: Path, force: bool = False, progress=None) -> di
         "frame_ms_p95": float(np.percentile(deltas, 95)) if len(deltas) else 0.0,
         "frame_ms_max": float(deltas.max()) if len(deltas) else 0.0,
         "dropped_frames": dropped,
+        "content_region": region,
+        "content_region_full": region["w"] == meta["width"] and region["h"] == meta["height"],
+        "tears_enabled": detect_tears,
         "marker_found": marker_found,
         "game_frame_count": new_game_count,
         "game_fps_avg": (new_game_count - 1) / game_duration if game_duration else 0.0,
@@ -207,8 +275,15 @@ def format_summary(metrics: dict) -> str:
         f"dropped frames: {s.get('dropped_frames', 0)} (refreshes with no new present)",
         f"held >={STALL_REFRESHES}x refresh: {len(s['stalls'])} " + (str(s["stalls"][:20]) if s["stalls"] else ""),
         f"repeated (identical): {len(s['duplicates'])} " + (str(s["duplicates"][:20]) if s["duplicates"] else ""),
-        f"tear suspects:  {len(s['tears'])} " + (str(s["tears"][:20]) if s["tears"] else ""),
     ]
+    if s.get("tears_enabled"):
+        region = s.get("content_region") or {}
+        scope = "full frame" if s.get("content_region_full") else \
+            f"{region.get('w')}x{region.get('h')} @ ({region.get('x')},{region.get('y')})"
+        lines.append(f"tear suspects:  {len(s['tears'])} " + (str(s["tears"][:20]) if s["tears"] else ""))
+        lines.append(f"  (scoped to content region {scope})")
+    else:
+        lines.append("tear detection: off (vsync'd/editor capture can't tear; enable with --tears)")
     if s.get("marker_found"):
         lines += [
             f"game frames:    {s['game_frame_count']} unique ({s['game_fps_avg']:.1f} game fps)",
@@ -233,6 +308,9 @@ def main() -> None:
     p.add_argument("session", help="session directory (e.g. sessions/2026-07-03_120000)")
     p.add_argument("--csv", default=None, help="also export per-frame metrics to this CSV file")
     p.add_argument("--force", action="store_true", help="recompute even if cached")
+    p.add_argument("--tears", action="store_true",
+                   help="enable tear detection (off by default; only meaningful for a genuinely "
+                        "tearing, non-vsync'd source, not DWM/editor capture)")
     args = p.parse_args()
 
     session_dir = Path(args.session)
@@ -241,7 +319,8 @@ def main() -> None:
         if done % 20 == 0 or done == total:
             print(f"\ranalyzing {done}/{total}", end="", flush=True)
 
-    metrics = compute_metrics(session_dir, force=args.force, progress=progress)
+    metrics = compute_metrics(session_dir, force=args.force, progress=progress,
+                              detect_tears=args.tears)
     print()
     print(format_summary(metrics))
 

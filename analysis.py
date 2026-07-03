@@ -28,7 +28,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-METRICS_VERSION = 2
+import gameframe
+
+METRICS_VERSION = 3
 
 DUPLICATE_DIFF_THRESHOLD = 0.02   # mean abs diff (0-255 scale) below this = pixel-identical frame
 PIXEL_CHANGE_THRESHOLD = 8        # per-pixel abs diff above this counts as "changed"
@@ -100,17 +102,35 @@ def compute_metrics(session_dir: Path, force: bool = False, progress=None) -> di
 
     frames_out = []
     prev = None
+    marker_loc = None       # cached anchor location once found (it doesn't move)
+    last_game_frame = None  # last successfully decoded counter
     for i in range(n):
-        cur = load_frame(session_dir, i).astype(np.int16)
+        cur_u8 = load_frame(session_dir, i)
+        cur = cur_u8.astype(np.int16)
         delta_ms = (stamps[i] - stamps[i - 1]) / 1e6 if i > 0 else None
         # how many refresh intervals the *previous* frame occupied before
         # this one appeared; ~1 is smooth, >=2 means a frame was held/dropped
         held = delta_ms / refresh_ms if (delta_ms is not None and refresh_ms) else None
+
+        # Unity game-frame marker: locate once, then decode each frame. If the
+        # cached spot stops decoding (marker moved/occluded), try to relocate.
+        if marker_loc is None:
+            marker_loc = gameframe.locate_marker(cur_u8)
+        game_frame = gameframe.decode_at(cur_u8, marker_loc)
+        if game_frame is None:
+            relocated = gameframe.locate_marker(cur_u8)
+            if relocated is not None:
+                marker_loc = relocated
+                game_frame = gameframe.decode_at(cur_u8, marker_loc)
+        new_game_frame = game_frame is not None and game_frame != last_game_frame
+
         entry = {
             "index": i,
             "t_ms": (stamps[i] - t0) / 1e6,
             "delta_ms": delta_ms,
             "refreshes_held": held,
+            "game_frame": game_frame,
+            "new_game_frame": new_game_frame,
             "luma": float(cur.mean()),
             "diff_mean": None,
             "pct_changed": None,
@@ -118,6 +138,8 @@ def compute_metrics(session_dir: Path, force: bool = False, progress=None) -> di
             "stall": held is not None and held >= STALL_REFRESHES,
             "tear": False,
         }
+        if game_frame is not None:
+            last_game_frame = game_frame
         if prev is not None:
             diff = np.abs(cur - prev)
             entry["diff_mean"] = float(diff.mean())
@@ -137,7 +159,20 @@ def compute_metrics(session_dir: Path, force: bool = False, progress=None) -> di
     dropped = sum(max(0, round(f["refreshes_held"]) - 1)
                   for f in frames_out if f["refreshes_held"] is not None)
 
+    # Game-frame marker stats. "skipped" = game frames that were rendered
+    # (counter advanced by >1) but never captured - e.g. the game ran faster
+    # than the monitor could display.
+    decoded = [f["game_frame"] for f in frames_out if f["game_frame"] is not None]
+    marker_found = len(decoded) > 0
+    new_game_count = sum(1 for f in frames_out if f["new_game_frame"])
+    game_skipped = sum(max(0, b - a - 1) for a, b in zip(decoded, decoded[1:]) if b > a)
+
     duration_s = (stamps[-1] - t0) / 1e9 if n > 1 else 0.0
+    game_duration = None
+    if marker_found:
+        gf_stamps = [stamps[f["index"]] for f in frames_out if f["new_game_frame"]]
+        if len(gf_stamps) > 1:
+            game_duration = (gf_stamps[-1] - gf_stamps[0]) / 1e9
     summary = {
         "frame_count": n,
         "duration_s": duration_s,
@@ -147,6 +182,10 @@ def compute_metrics(session_dir: Path, force: bool = False, progress=None) -> di
         "frame_ms_p95": float(np.percentile(deltas, 95)) if len(deltas) else 0.0,
         "frame_ms_max": float(deltas.max()) if len(deltas) else 0.0,
         "dropped_frames": dropped,
+        "marker_found": marker_found,
+        "game_frame_count": new_game_count,
+        "game_fps_avg": (new_game_count - 1) / game_duration if game_duration else 0.0,
+        "game_frames_skipped": game_skipped,
         "duplicates": [f["index"] for f in frames_out if f["duplicate"]],
         "stalls": [f["index"] for f in frames_out if f["stall"]],
         "tears": [f["index"] for f in frames_out if f["tear"]],
@@ -170,12 +209,19 @@ def format_summary(metrics: dict) -> str:
         f"repeated (identical): {len(s['duplicates'])} " + (str(s["duplicates"][:20]) if s["duplicates"] else ""),
         f"tear suspects:  {len(s['tears'])} " + (str(s["tears"][:20]) if s["tears"] else ""),
     ]
+    if s.get("marker_found"):
+        lines += [
+            f"game frames:    {s['game_frame_count']} unique ({s['game_fps_avg']:.1f} game fps)",
+            f"game skipped:   {s['game_frames_skipped']} (rendered but never displayed)",
+        ]
+    else:
+        lines.append("game frames:    no marker found (add unity/FrameMarker.cs to your scene)")
     return "\n".join(lines)
 
 
 def export_csv(metrics: dict, out_path: Path) -> None:
-    fields = ["index", "t_ms", "delta_ms", "refreshes_held", "diff_mean", "pct_changed", "luma",
-              "duplicate", "stall", "tear"]
+    fields = ["index", "t_ms", "delta_ms", "refreshes_held", "game_frame", "new_game_frame",
+              "diff_mean", "pct_changed", "luma", "duplicate", "stall", "tear"]
     with open(out_path, "w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()

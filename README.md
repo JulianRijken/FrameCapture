@@ -62,6 +62,38 @@ refreshes each frame stayed on screen:
   e.g. a paused frame). Distinct from the false duplicates paced polling used
   to produce.
 
+## Tagging game frames (Unity)
+
+When you capture the monitor you record what the *display* showed, which may
+repeat the same game frame several times (game slower than the monitor) or miss
+game frames entirely (game faster than the monitor). To know exactly which game
+frame each capture shows, have Unity stamp its frame number on screen and let
+the analyzer read it back from the pixels — no clock-sync needed.
+
+1. Copy [`unity/FrameMarker.cs`](unity/FrameMarker.cs) into your project's
+   `Assets/` folder.
+2. Add the **FrameMarker** component to any GameObject in your scene.
+3. Enter Play mode and capture as usual. For cleanest decoding, run the Game
+   view at 1:1 scale or **Maximize On Play** so the marker isn't interpolated.
+
+The component draws a tiny RGB-anchored binary counter (`Time.frameCount`) in
+the top-left of the Game view. Analysis finds it automatically, so every
+captured frame gets:
+
+- **game frame** — the decoded Unity frame number (or none if the marker isn't
+  visible in that capture).
+- **new game frame** — true when the number changed from the previous capture,
+  i.e. this is a genuinely new game frame rather than a monitor repeat.
+
+The report then adds **unique game frames**, **game fps**, and **skipped**
+(game frames that were rendered but never displayed). In the viewer, toggle
+**only game frames** (checkbox or the `g` key) to step through one image per
+game frame; the timeline dims the monitor repeats so you can see the cadence.
+
+The marker sits in the top-left corner — if it covers something you need, move
+it with the component's `originX` / `originY` fields; analysis locates it
+wherever it is.
+
 ## CLI workflow
 
 **1. Capture** — start the capture, alt-tab to your game during the countdown:
@@ -91,6 +123,7 @@ Frames are held in RAM during capture (capped at ~4 GB, override with
 | Home / End | first / last frame |
 | Space | play at recorded frame times |
 | D | cycle view: normal / diff heatmap / changed pixels |
+| G | toggle "only game frames" (needs the Unity marker) |
 | S | save current frame (saves the active view, incl. overlays) |
 | click timeline | seek |
 

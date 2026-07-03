@@ -15,6 +15,7 @@ Controls:
 
 import argparse
 import sys
+import bisect
 import tkinter as tk
 from collections import OrderedDict
 from pathlib import Path
@@ -32,6 +33,7 @@ CACHE_SIZE = 48
 BAR_OK = "#3fa66a"
 BAR_STALL = "#d64545"
 BAR_DUP = "#8a8a8a"
+BAR_DIM = "#33413a"
 TEAR_TICK = "#d24bd2"
 CURSOR = "#f0f0f0"
 
@@ -65,6 +67,10 @@ class Viewer:
         self.playing = False
         self._photo = None  # keep a reference or Tk garbage-collects the image
 
+        # game-frame filtering: indices of captures that show a *new* game frame
+        self.marker_found = metrics["summary"].get("marker_found", False)
+        self.game_indices = [f["index"] for f in self.frames if f.get("new_game_frame")]
+
         root.title(f"frame viewer - {session_dir.name}")
         root.geometry("1400x900")
         root.configure(bg="#1e1e1e")
@@ -84,6 +90,16 @@ class Viewer:
         mode_box.bind("<<ComboboxSelected>>", lambda e: self.set_mode(VIEW_MODES.index(self.mode_var.get())))
         self._btn(toolbar, "save frame", self.save_frame)
         self._btn(toolbar, "export csv", self.export_csv)
+
+        self.only_game = tk.BooleanVar(value=False)
+        if self.marker_found:
+            chk = tk.Checkbutton(
+                toolbar, text="only game frames (g)", variable=self.only_game,
+                command=self.on_filter_toggle, bg="#2a2a2a", fg="#ccc", selectcolor="#2a2a2a",
+                activebackground="#2a2a2a", activeforeground="#fff", relief=tk.FLAT,
+                highlightthickness=0,
+            )
+            chk.pack(side=tk.LEFT, padx=8)
 
         body = tk.Frame(root, bg="#1e1e1e")
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -111,6 +127,7 @@ class Viewer:
         root.bind("<space>", lambda e: self.toggle_play())
         root.bind("<d>", lambda e: self.set_mode((self.mode + 1) % len(VIEW_MODES)))
         root.bind("<s>", lambda e: self.save_frame())
+        root.bind("<g>", lambda e: self.toggle_filter())
 
         self.render()
         self.draw_timeline()
@@ -124,11 +141,41 @@ class Viewer:
 
     # ---- navigation ----
 
+    def _filtering(self) -> bool:
+        return self.only_game.get() and bool(self.game_indices)
+
     def step(self, delta: int):
-        self.seek(self.index + delta)
+        if self._filtering():
+            # move by |delta| positions within the new-game-frame list
+            gi = self.game_indices
+            pos = bisect.bisect_left(gi, self.index)
+            if pos >= len(gi) or gi[pos] != self.index:
+                # current frame isn't a game frame; land on the neighbour first
+                pos = pos if delta > 0 else pos - 1
+            else:
+                pos += (1 if delta > 0 else -1) * max(1, abs(delta) // 10 or 1)
+            pos = max(0, min(len(gi) - 1, pos))
+            self.seek(gi[pos])
+        else:
+            self.seek(self.index + delta)
 
     def seek(self, index: int):
         self.index = max(0, min(self.n - 1, index))
+        self.render()
+        self.draw_timeline()
+
+    def toggle_filter(self):
+        if not self.marker_found:
+            return
+        self.only_game.set(not self.only_game.get())
+        self.on_filter_toggle()
+
+    def on_filter_toggle(self):
+        # snap to the nearest new-game frame at or before the current index
+        if self._filtering():
+            gi = self.game_indices
+            pos = bisect.bisect_right(gi, self.index) - 1
+            self.index = gi[max(0, pos)]
         self.render()
         self.draw_timeline()
 
@@ -150,7 +197,16 @@ class Viewer:
             self.playing = False
             self.play_btn.config(text="play")
             return
-        self.seek(self.index + 1)
+        if self._filtering():
+            gi = self.game_indices
+            pos = bisect.bisect_right(gi, self.index)
+            if pos >= len(gi):
+                self.playing = False
+                self.play_btn.config(text="play")
+                return
+            self.seek(gi[pos])
+        else:
+            self.seek(self.index + 1)
         delta = self.frames[self.index]["delta_ms"] or 16.7
         self.root.after(max(1, int(delta)), self._play_tick)
 
@@ -200,8 +256,16 @@ class Viewer:
         label = {"duplicate": "repeat", "stall": "held frame", "tear": "tear"}
         flags = [label[name] for name in ("duplicate", "stall", "tear") if f.get(name)]
         hz = s.get("refresh_hz", 0.0)
+
+        gf = f.get("game_frame")
+        if self.marker_found:
+            gf_txt = f"{gf}" + ("  (new)" if f.get("new_game_frame") else "  (repeat)") if gf is not None else "no marker"
+        else:
+            gf_txt = "-"
+
         lines = [
             f"frame     {f['index'] + 1} / {self.n}",
+            f"game frame{'  ' + gf_txt}",
             f"time      {fmt(f['t_ms'], ' ms')}",
             f"delta     {fmt(f['delta_ms'], ' ms')}",
             f"held      {fmt(f.get('refreshes_held'), ' refreshes', 2)}",
@@ -223,11 +287,23 @@ class Viewer:
             f"held      {len(s['stalls'])}",
             f"repeats   {len(s['duplicates'])}",
             f"tears     {len(s['tears'])}",
+        ]
+        if self.marker_found:
+            lines += [
+                "",
+                "--- game ---",
+                f"game fr   {s.get('game_frame_count', 0)} unique",
+                f"game fps  {s.get('game_fps_avg', 0.0):.1f}",
+                f"skipped   {s.get('game_frames_skipped', 0)}",
+                f"filter    {'ON (game only)' if self._filtering() else 'off'}",
+            ]
+        lines += [
             "",
             "--- keys ---",
             "arrows    step (+shift = x10)",
             "space     play/pause",
             "d         cycle view mode",
+            "g         only game frames" if self.marker_found else "",
             "s         save frame",
         ]
         self.info.config(state=tk.NORMAL)
@@ -249,22 +325,38 @@ class Viewer:
         graph_h = h - graph_top - 4
         bar_w = w / self.n
 
+        # when the game marker is present, dim captures that are NOT a new game
+        # frame so monitor-level repeats of the same game frame stand out
+        dim_repeats = self.marker_found
         for i, f in enumerate(self.frames):
             x0 = i * bar_w
             x1 = max(x0 + bar_w - (1 if bar_w > 2 else 0), x0 + 1)
             bh = (deltas[i] / max_delta) * graph_h
-            color = BAR_STALL if f["stall"] else (BAR_DUP if f["duplicate"] else BAR_OK)
+            if dim_repeats and not f.get("new_game_frame"):
+                color = BAR_DIM
+            else:
+                color = BAR_STALL if f["stall"] else (BAR_DUP if f["duplicate"] else BAR_OK)
             tl.create_rectangle(x0, h - 4 - bh, x1, h - 4, fill=color, width=0)
             if f["tear"]:
                 tl.create_rectangle(x0, 2, x1, 10, fill=TEAR_TICK, width=0)
 
         cx = (self.index + 0.5) * bar_w
         tl.create_line(cx, 0, cx, h, fill=CURSOR, width=1)
-        tl.create_text(6, graph_top - 8, anchor=tk.W, fill="#888", font=("Consolas", 8),
-                       text=f"frame time (max {max_delta:.1f} ms) - green ok / red held frame / gray repeat / magenta tear")
+        legend = (f"frame time (max {max_delta:.1f} ms) - "
+                  + ("green new game frame / dim = same game frame repeated"
+                     if dim_repeats
+                     else "green ok / red held frame / gray repeat / magenta tear"))
+        tl.create_text(6, graph_top - 8, anchor=tk.W, fill="#888", font=("Consolas", 8), text=legend)
 
     def on_timeline_click(self, event):
-        self.seek(int(event.x / max(1, self.timeline.winfo_width()) * self.n))
+        idx = int(event.x / max(1, self.timeline.winfo_width()) * self.n)
+        if self._filtering():  # snap to the nearest new-game frame
+            gi = self.game_indices
+            pos = bisect.bisect_left(gi, idx)
+            cands = [gi[p] for p in (pos - 1, pos) if 0 <= p < len(gi)]
+            if cands:
+                idx = min(cands, key=lambda g: abs(g - idx))
+        self.seek(idx)
 
     # ---- export ----
 

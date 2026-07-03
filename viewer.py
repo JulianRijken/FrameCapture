@@ -1,0 +1,312 @@
+"""Interactive frame-by-frame viewer for captured sessions.
+
+Usage:
+    python viewer.py sessions/<name>
+
+Controls:
+    Left/Right          step one frame
+    Shift+Left/Right    jump 10 frames
+    Home/End            first/last frame
+    Space               play/pause (at recorded frame times)
+    D                   cycle view mode (normal / diff heatmap / changed pixels)
+    Click timeline      seek
+    S                   save current frame as PNG
+"""
+
+import argparse
+import sys
+import tkinter as tk
+from collections import OrderedDict
+from pathlib import Path
+from tkinter import filedialog, ttk
+
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
+
+import analysis
+
+VIEW_MODES = ["normal", "diff heatmap", "changed pixels"]
+CACHE_SIZE = 48
+
+BAR_OK = "#3fa66a"
+BAR_STALL = "#d64545"
+BAR_DUP = "#8a8a8a"
+TEAR_TICK = "#d24bd2"
+CURSOR = "#f0f0f0"
+
+
+class FrameCache:
+    def __init__(self, session_dir: Path):
+        self.session_dir = session_dir
+        self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
+
+    def get(self, index: int) -> np.ndarray:
+        if index in self._cache:
+            self._cache.move_to_end(index)
+            return self._cache[index]
+        frame = analysis.load_frame(self.session_dir, index)
+        self._cache[index] = frame
+        if len(self._cache) > CACHE_SIZE:
+            self._cache.popitem(last=False)
+        return frame
+
+
+class Viewer:
+    def __init__(self, root: tk.Tk, session_dir: Path, metrics: dict):
+        self.root = root
+        self.session_dir = session_dir
+        self.metrics = metrics
+        self.frames = metrics["frames"]
+        self.n = len(self.frames)
+        self.cache = FrameCache(session_dir)
+        self.index = 0
+        self.mode = 0
+        self.playing = False
+        self._photo = None  # keep a reference or Tk garbage-collects the image
+
+        root.title(f"frame viewer - {session_dir.name}")
+        root.geometry("1400x900")
+        root.configure(bg="#1e1e1e")
+
+        toolbar = tk.Frame(root, bg="#2a2a2a")
+        toolbar.pack(side=tk.TOP, fill=tk.X)
+        self._btn(toolbar, "|<", lambda: self.seek(0))
+        self._btn(toolbar, "< prev", lambda: self.step(-1))
+        self.play_btn = self._btn(toolbar, "play", self.toggle_play)
+        self._btn(toolbar, "next >", lambda: self.step(1))
+        self._btn(toolbar, ">|", lambda: self.seek(self.n - 1))
+        tk.Label(toolbar, text="  view:", bg="#2a2a2a", fg="#ccc").pack(side=tk.LEFT)
+        self.mode_var = tk.StringVar(value=VIEW_MODES[0])
+        mode_box = ttk.Combobox(toolbar, textvariable=self.mode_var, values=VIEW_MODES,
+                                state="readonly", width=16)
+        mode_box.pack(side=tk.LEFT, padx=4)
+        mode_box.bind("<<ComboboxSelected>>", lambda e: self.set_mode(VIEW_MODES.index(self.mode_var.get())))
+        self._btn(toolbar, "save frame", self.save_frame)
+        self._btn(toolbar, "export csv", self.export_csv)
+
+        body = tk.Frame(root, bg="#1e1e1e")
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        self.canvas = tk.Canvas(body, bg="#111", highlightthickness=0)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.canvas.bind("<Configure>", lambda e: self.render())
+
+        self.info = tk.Text(body, width=42, bg="#242424", fg="#ddd", relief=tk.FLAT,
+                            font=("Consolas", 10), state=tk.DISABLED, padx=10, pady=10)
+        self.info.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.timeline = tk.Canvas(root, height=90, bg="#161616", highlightthickness=0)
+        self.timeline.pack(side=tk.BOTTOM, fill=tk.X)
+        self.timeline.bind("<Button-1>", self.on_timeline_click)
+        self.timeline.bind("<B1-Motion>", self.on_timeline_click)
+        self.timeline.bind("<Configure>", lambda e: self.draw_timeline())
+
+        root.bind("<Left>", lambda e: self.step(-1))
+        root.bind("<Right>", lambda e: self.step(1))
+        root.bind("<Shift-Left>", lambda e: self.step(-10))
+        root.bind("<Shift-Right>", lambda e: self.step(10))
+        root.bind("<Home>", lambda e: self.seek(0))
+        root.bind("<End>", lambda e: self.seek(self.n - 1))
+        root.bind("<space>", lambda e: self.toggle_play())
+        root.bind("<d>", lambda e: self.set_mode((self.mode + 1) % len(VIEW_MODES)))
+        root.bind("<s>", lambda e: self.save_frame())
+
+        self.render()
+        self.draw_timeline()
+
+    def _btn(self, parent, text, cmd):
+        b = tk.Button(parent, text=text, command=cmd, bg="#3a3a3a", fg="#eee",
+                      relief=tk.FLAT, padx=10, pady=4, activebackground="#4a4a4a",
+                      activeforeground="#fff")
+        b.pack(side=tk.LEFT, padx=3, pady=4)
+        return b
+
+    # ---- navigation ----
+
+    def step(self, delta: int):
+        self.seek(self.index + delta)
+
+    def seek(self, index: int):
+        self.index = max(0, min(self.n - 1, index))
+        self.render()
+        self.draw_timeline()
+
+    def set_mode(self, mode: int):
+        self.mode = mode
+        self.mode_var.set(VIEW_MODES[mode])
+        self.render()
+
+    def toggle_play(self):
+        self.playing = not self.playing
+        self.play_btn.config(text="pause" if self.playing else "play")
+        if self.playing:
+            self._play_tick()
+
+    def _play_tick(self):
+        if not self.playing:
+            return
+        if self.index >= self.n - 1:
+            self.playing = False
+            self.play_btn.config(text="play")
+            return
+        self.seek(self.index + 1)
+        delta = self.frames[self.index]["delta_ms"] or 16.7
+        self.root.after(max(1, int(delta)), self._play_tick)
+
+    # ---- rendering ----
+
+    def compose(self) -> np.ndarray:
+        cur = self.cache.get(self.index)
+        if self.mode == 0 or self.index == 0:
+            return cur
+        prev = self.cache.get(self.index - 1)
+        diff = cv2.absdiff(cur, prev)
+        if self.mode == 1:  # heatmap of change intensity over dimmed frame
+            gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
+            heat = cv2.applyColorMap(cv2.convertScaleAbs(gray, alpha=4.0), cv2.COLORMAP_JET)
+            base = (cur * 0.25).astype(np.uint8)
+            return cv2.addWeighted(base, 1.0, heat, 0.75, 0)
+        # changed-pixels mask: white where any channel moved past threshold
+        mask = diff.max(axis=2) > analysis.PIXEL_CHANGE_THRESHOLD
+        out = (cur * 0.25).astype(np.uint8)
+        out[mask] = (255, 255, 255)
+        return out
+
+    def render(self):
+        cw = self.canvas.winfo_width()
+        ch = self.canvas.winfo_height()
+        if cw < 10 or ch < 10:
+            return
+        img = self.compose()
+        h, w = img.shape[:2]
+        scale = min(cw / w, ch / h)
+        disp = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))),
+                          interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
+        self._photo = ImageTk.PhotoImage(Image.fromarray(rgb))
+        self.canvas.delete("all")
+        self.canvas.create_image(cw // 2, ch // 2, image=self._photo)
+        self.update_info()
+
+    def update_info(self):
+        f = self.frames[self.index]
+        s = self.metrics["summary"]
+
+        def fmt(v, suffix="", nd=2):
+            return f"{v:.{nd}f}{suffix}" if v is not None else "-"
+
+        # rename flags for the panel: "stall" == a held/dropped frame
+        label = {"duplicate": "repeat", "stall": "held frame", "tear": "tear"}
+        flags = [label[name] for name in ("duplicate", "stall", "tear") if f.get(name)]
+        hz = s.get("refresh_hz", 0.0)
+        lines = [
+            f"frame     {f['index'] + 1} / {self.n}",
+            f"time      {fmt(f['t_ms'], ' ms')}",
+            f"delta     {fmt(f['delta_ms'], ' ms')}",
+            f"held      {fmt(f.get('refreshes_held'), ' refreshes', 2)}",
+            f"inst fps  {fmt(1000.0 / f['delta_ms'] if f['delta_ms'] else None, '', 1)}",
+            f"diff      {fmt(f['diff_mean'])} mean abs",
+            f"changed   {fmt(f['pct_changed'], ' %', 1)}",
+            f"luma      {fmt(f['luma'], '', 1)}",
+            f"flags     {', '.join(flags) if flags else 'none'}",
+            "",
+            "--- session ---",
+            f"frames    {s['frame_count']} distinct",
+            f"duration  {s['duration_s']:.2f} s",
+            f"avg fps   {s['fps_avg']:.1f}",
+            f"refresh   {f'{hz:.0f} Hz' if hz else 'unknown'}",
+            f"median    {s['frame_ms_median']:.2f} ms",
+            f"p95       {s['frame_ms_p95']:.2f} ms",
+            f"max       {s['frame_ms_max']:.2f} ms",
+            f"dropped   {s.get('dropped_frames', 0)}",
+            f"held      {len(s['stalls'])}",
+            f"repeats   {len(s['duplicates'])}",
+            f"tears     {len(s['tears'])}",
+            "",
+            "--- keys ---",
+            "arrows    step (+shift = x10)",
+            "space     play/pause",
+            "d         cycle view mode",
+            "s         save frame",
+        ]
+        self.info.config(state=tk.NORMAL)
+        self.info.delete("1.0", tk.END)
+        self.info.insert("1.0", "\n".join(lines))
+        self.info.config(state=tk.DISABLED)
+
+    def draw_timeline(self):
+        tl = self.timeline
+        w = tl.winfo_width()
+        h = tl.winfo_height()
+        if w < 10:
+            return
+        tl.delete("all")
+
+        deltas = [f["delta_ms"] or 0.0 for f in self.frames]
+        max_delta = max(max(deltas), 1e-6)
+        graph_top = 14
+        graph_h = h - graph_top - 4
+        bar_w = w / self.n
+
+        for i, f in enumerate(self.frames):
+            x0 = i * bar_w
+            x1 = max(x0 + bar_w - (1 if bar_w > 2 else 0), x0 + 1)
+            bh = (deltas[i] / max_delta) * graph_h
+            color = BAR_STALL if f["stall"] else (BAR_DUP if f["duplicate"] else BAR_OK)
+            tl.create_rectangle(x0, h - 4 - bh, x1, h - 4, fill=color, width=0)
+            if f["tear"]:
+                tl.create_rectangle(x0, 2, x1, 10, fill=TEAR_TICK, width=0)
+
+        cx = (self.index + 0.5) * bar_w
+        tl.create_line(cx, 0, cx, h, fill=CURSOR, width=1)
+        tl.create_text(6, graph_top - 8, anchor=tk.W, fill="#888", font=("Consolas", 8),
+                       text=f"frame time (max {max_delta:.1f} ms) - green ok / red held frame / gray repeat / magenta tear")
+
+    def on_timeline_click(self, event):
+        self.seek(int(event.x / max(1, self.timeline.winfo_width()) * self.n))
+
+    # ---- export ----
+
+    def save_frame(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".png",
+            initialfile=f"{self.session_dir.name}_frame{self.index:05d}.png",
+            filetypes=[("PNG", "*.png")],
+        )
+        if path:
+            cv2.imwrite(path, self.compose())
+
+    def export_csv(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            initialfile=f"{self.session_dir.name}_metrics.csv",
+            filetypes=[("CSV", "*.csv")],
+        )
+        if path:
+            analysis.export_csv(self.metrics, Path(path))
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("session", help="session directory (e.g. sessions/2026-07-03_120000)")
+    args = p.parse_args()
+
+    session_dir = Path(args.session)
+    if not (session_dir / "meta.json").exists():
+        sys.exit(f"no session found at {session_dir}")
+
+    def progress(done, total):
+        if done % 20 == 0 or done == total:
+            print(f"\ranalyzing {done}/{total}", end="", flush=True)
+
+    metrics = analysis.compute_metrics(session_dir, progress=progress)
+    print()
+
+    root = tk.Tk()
+    Viewer(root, session_dir, metrics)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

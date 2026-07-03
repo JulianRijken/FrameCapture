@@ -1,0 +1,11 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Captured sessions (large, local data)
+sessions/
+
+# OS
+Thumbs.db
+desktop.ini

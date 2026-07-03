@@ -70,11 +70,20 @@ game frames entirely (game faster than the monitor). To know exactly which game
 frame each capture shows, have Unity stamp its frame number on screen and let
 the analyzer read it back from the pixels — no clock-sync needed.
 
-1. Copy [`unity/FrameMarker.cs`](unity/FrameMarker.cs) into your project's
-   `Assets/` folder.
-2. Add the **FrameMarker** component to any GameObject in your scene.
+1. Copy the [`unity/`](unity/) contents into your project's `Assets/` folder,
+   keeping the `Editor/` subfolder — i.e. `Assets/…/FrameMarker.cs` and
+   `Assets/…/Editor/AnalysisPreferences.cs`.
+2. Open **Edit ▸ Preferences ▸ Analysis** and tick **Enable frame marker**
+   (on by default). The same pane sets the marker's size and position.
 3. Enter Play mode and capture as usual. For cleanest decoding, run the Game
    view at 1:1 scale or **Maximize On Play** so the marker isn't interpolated.
+
+You don't add anything to your scenes: the marker **spawns itself** when play
+starts and uses `DontDestroyOnLoad`, so it persists across every scene. (If you
+added the `FrameMarker` component manually with an earlier version, remove it —
+the auto-spawned instance replaces it.) Toggling the preference while playing
+takes effect immediately. In a player build the marker only appears in
+**development builds**, so it can't leak into a release.
 
 The component draws a tiny RGB-anchored binary counter (`Time.frameCount`) in
 the top-left of the Game view. Analysis finds it automatically, so every
@@ -91,8 +100,8 @@ The report then adds **unique game frames**, **game fps**, and **skipped**
 game frame; the timeline dims the monitor repeats so you can see the cadence.
 
 The marker sits in the top-left corner — if it covers something you need, move
-it with the component's `originX` / `originY` fields; analysis locates it
-wherever it is.
+it with the **Origin X / Origin Y** fields in Preferences ▸ Analysis; analysis
+locates it wherever it is.
 
 ## CLI workflow
 

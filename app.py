@@ -28,6 +28,7 @@ from viewer import Viewer
 ROOT_DIR = Path(__file__).resolve().parent
 SESSIONS_DIR = ROOT_DIR / "sessions"
 ICON_PATH = ROOT_DIR / "app.ico"
+CONFIG_PATH = ROOT_DIR / "config.json"
 
 BG = "#1e1e1e"
 PANEL = "#2a2a2a"
@@ -36,6 +37,20 @@ FG = "#ddd"
 
 def dir_size_mb(path: Path) -> float:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) / 1e6
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(CONFIG_PATH.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg))
+    except OSError:
+        pass
 
 
 def set_icon(window) -> None:
@@ -82,21 +97,35 @@ class CaptureDialog(tk.Toplevel):
             if r == 0:
                 entry.focus_set()
 
+        # capture-area (region) controls, remembered between captures
+        saved = load_config().get("region")
+        self.region = tuple(saved) if saved else None
+        self.region_var = tk.StringVar()
+        self._update_region_label()
+        rrow = len(rows)
+        tk.Label(body, text="capture area", bg=BG, fg=FG).grid(row=rrow, column=0, sticky=tk.W, pady=(8, 0))
+        tk.Label(body, textvariable=self.region_var, bg=BG, fg="#8fbf9f").grid(
+            row=rrow, column=1, sticky=tk.W, padx=(12, 0), pady=(8, 0))
+        rbtns = tk.Frame(body, bg=BG)
+        rbtns.grid(row=rrow + 1, column=1, sticky=tk.W, padx=(12, 0))
+        tk.Button(rbtns, text="select region…", command=self._select_region, bg="#3a3a3a",
+                  fg="#eee", relief=tk.FLAT, padx=8, pady=2).pack(side=tk.LEFT)
+        tk.Button(rbtns, text="full monitor", command=self._clear_region, bg="#3a3a3a",
+                  fg="#eee", relief=tk.FLAT, padx=8, pady=2).pack(side=tk.LEFT, padx=(6, 0))
+
         tk.Label(
             body,
-            text=("every distinct frame the screen presents is recorded.\n"
-                  "refresh rate is the reference used to measure how many\n"
-                  "refreshes each frame stayed up (held/dropped frames) -\n"
-                  "it is prefilled from the monitor; 'auto' also works.\n\n"
+            text=("capturing only the game window saves space and analysis\n"
+                  "time. refresh rate is the reference for held/dropped frames.\n\n"
                   "the app minimizes while capturing -\n"
                   "switch to your game during the countdown.\n"
                   "beeps: each countdown second, high = start,\n"
                   "double = done (window comes back)"),
             bg=BG, fg="#888", justify=tk.LEFT,
-        ).grid(row=len(rows), column=0, columnspan=2, sticky=tk.W, pady=(10, 4))
+        ).grid(row=rrow + 2, column=0, columnspan=2, sticky=tk.W, pady=(10, 4))
 
         btns = tk.Frame(body, bg=BG)
-        btns.grid(row=len(rows) + 1, column=0, columnspan=2, sticky=tk.E, pady=(8, 0))
+        btns.grid(row=rrow + 3, column=0, columnspan=2, sticky=tk.E, pady=(8, 0))
         tk.Button(btns, text="cancel", command=self.destroy, bg="#3a3a3a", fg="#eee",
                   relief=tk.FLAT, padx=12, pady=4).pack(side=tk.RIGHT, padx=(6, 0))
         tk.Button(btns, text="start capture", command=self._start, bg="#2f6b45", fg="#fff",
@@ -104,6 +133,34 @@ class CaptureDialog(tk.Toplevel):
 
         self.bind("<Return>", lambda e: self._start())
         self.bind("<Escape>", lambda e: self.destroy())
+
+    def _update_region_label(self):
+        if self.region:
+            l, t, r, b = self.region
+            self.region_var.set(f"{r - l} x {b - t}  @ {l},{t}")
+        else:
+            self.region_var.set("full monitor")
+
+    def _select_region(self):
+        import region_select
+        # hide the app + dialog so only the game/desktop shows under the overlay
+        self.withdraw()
+        self.master.withdraw()
+        self.update()
+        try:
+            reg = region_select.select_region(self.master)
+        finally:
+            self.master.deiconify()
+            self.deiconify()
+            self.lift()
+            self.grab_set()
+        if reg:
+            self.region = reg
+            self._update_region_label()
+
+    def _clear_region(self):
+        self.region = None
+        self._update_region_label()
 
     def _start(self):
         try:
@@ -123,8 +180,9 @@ class CaptureDialog(tk.Toplevel):
         if (SESSIONS_DIR / name).exists():
             messagebox.showerror("name taken", f"session '{name}' already exists", parent=self)
             return
+        save_config({**load_config(), "region": list(self.region) if self.region else None})
         self.destroy()
-        self.on_start(name, seconds, delay, monitor, refresh)
+        self.on_start(name, seconds, delay, monitor, refresh, self.region)
 
 
 class App:
@@ -285,15 +343,18 @@ class App:
 
     # ---- capture flow ----
 
-    def _start_capture(self, name: str, seconds: float, delay: float, monitor: int, refresh: float = 0.0):
+    def _start_capture(self, name: str, seconds: float, delay: float, monitor: int,
+                       refresh: float = 0.0, region=None):
         self._set_busy(True)
         self.root.withdraw()  # keep the app out of the captured frames
         session_dir = SESSIONS_DIR / name
         threading.Thread(
-            target=self._capture_worker, args=(session_dir, seconds, delay, monitor, refresh), daemon=True
+            target=self._capture_worker, args=(session_dir, seconds, delay, monitor, refresh, region),
+            daemon=True,
         ).start()
 
-    def _capture_worker(self, session_dir: Path, seconds: float, delay: float, monitor: int, refresh: float):
+    def _capture_worker(self, session_dir: Path, seconds: float, delay: float, monitor: int,
+                        refresh: float, region):
         try:
             remaining = delay
             while remaining > 0:
@@ -305,7 +366,7 @@ class App:
             winsound.Beep(1200, 150)
             self.q.put(("status", "capturing..."))
             frames, stamps = capture_mod.capture(
-                monitor, seconds,
+                monitor, seconds, region=region,
                 on_progress=lambda n, t: self.q.put(("status", f"capturing... {n} frames, {t:.1f}s")),
             )
             winsound.Beep(1200, 110)
@@ -315,7 +376,7 @@ class App:
 
             self.q.put(("restore",))  # capture is over, safe to show the window again
             capture_mod.save_session(
-                session_dir, frames, stamps, monitor, refresh_hz=refresh,
+                session_dir, frames, stamps, monitor, refresh_hz=refresh, region=region,
                 on_progress=lambda d, t: self.q.put(("progress", "saving", d, t)),
             )
             del frames  # release the RAM buffer before the analysis pass

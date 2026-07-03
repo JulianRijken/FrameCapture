@@ -27,10 +27,13 @@ resolution, disk size). From there:
 - **● new capture** — set duration, countdown, monitor, and refresh rate.
   The refresh field is prefilled with the monitor's detected rate (e.g. 144)
   and is used purely as the *analysis reference* for held/dropped frames —
-  see capture model below — not as a capture rate. The app minimizes itself
-  so it stays out of your frames; beeps mark each countdown second, a high
-  beep marks capture start, a double beep marks the end. The session is saved,
-  analysed, and opened in the viewer automatically.
+  see capture model below — not as a capture rate. Under **capture area**,
+  hit **select region…** to drag a box over just your game window (remembered
+  for next time) or **full monitor** to capture everything — see capturing a
+  region below. The app minimizes itself so it stays out of your frames; beeps
+  mark each countdown second, a high beep marks capture start, a double beep
+  marks the end. The session is saved, analysed, and opened in the viewer
+  automatically.
 - **open** (or double-click / Enter) — open a session in the frame viewer.
 - **open folder** — show the session's PNGs in Explorer.
 - **delete** (or Del key) — remove a session from disk, with confirmation.
@@ -61,6 +64,25 @@ refreshes each frame stayed on screen:
 - **repeat** — the app genuinely presented a pixel-identical image (rare;
   e.g. a paused frame). Distinct from the false duplicates paced polling used
   to produce.
+
+## Capturing a region
+
+Capturing only your game window instead of the whole monitor makes frames much
+smaller — less RAM during capture, less disk, and faster analysis — and keeps
+editor chrome out of the diffs. In the app, use **capture area ▸ select
+region…** (your choice is remembered); from the CLI:
+
+```
+.venv\Scripts\python capture.py --select                 # drag-select the area
+.venv\Scripts\python capture.py --region 60,40,1260,715  # left,top,right,bottom
+```
+
+Because the Desktop Duplication API signals on *any* desktop change, a change
+outside your region would otherwise yield an identical crop; those are dropped
+automatically, so you only store frames where the game area actually changed.
+The region is recorded in the session and everything else (game-frame marker,
+metrics, viewer) works the same. Region coordinates are relative to the primary
+monitor; for a non-primary monitor pass `--region` explicitly.
 
 ## Tagging game frames (Unity)
 
@@ -109,6 +131,8 @@ locates it wherever it is.
 
 ```
 .venv\Scripts\python capture.py --seconds 5 --delay 3
+.venv\Scripts\python capture.py --select                         # drag-select capture area
+.venv\Scripts\python capture.py --region 60,40,1260,715          # capture only this rectangle
 .venv\Scripts\python capture.py --refresh auto                   # detect refresh (default)
 .venv\Scripts\python capture.py --refresh 144                    # override analysis reference
 .venv\Scripts\python capture.py --name jitter_bug --seconds 10   # named session

@@ -6,6 +6,9 @@ __pycache__/
 # Captured sessions (large, local data)
 sessions/
 
+# Local app config (remembered capture region, etc.)
+config.json
+
 # OS
 Thumbs.db
 desktop.ini

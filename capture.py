@@ -143,6 +143,7 @@ def capture(
     seconds: float,
     max_frames: int = 0,
     ram_gb: float = DEFAULT_RAM_GB,
+    region: tuple[int, int, int, int] | None = None,
     on_progress=None,
 ) -> tuple[list[np.ndarray], list[int]]:
     """Event-driven capture: record every distinct frame the Desktop
@@ -158,6 +159,12 @@ def capture(
     stayed on screen (and thus dropped/held frames) is recovered later from
     the timestamp gaps - see analysis.py.
 
+    `region` (left, top, right, bottom, in monitor pixels) captures only that
+    rectangle - e.g. just the Unity Game view - which cuts RAM, disk, and
+    analysis time. Because the duplicator signals on any desktop change, a
+    change *outside* the region yields an identical crop; those are dropped so
+    only frames where the region actually changed are stored.
+
     max_frames <= 0 means auto-cap from the RAM budget once the first
     frame's size is known."""
     # bettercam's factory caches the camera per output; keep reusing it so
@@ -165,19 +172,24 @@ def capture(
     cam = bettercam.create(output_idx=monitor, output_color="BGR")
     frames: list[np.ndarray] = []
     stamps: list[int] = []
+    last: np.ndarray | None = None
 
     # Prime the duplicator so the first real grab is fast.
-    cam.grab()
+    cam.grab(region=region) if region else cam.grab()
 
     cap = max_frames
     t_start = time.perf_counter_ns()
     t_end = t_start + int(seconds * 1e9)
     while time.perf_counter_ns() < t_end:
-        frame = cam.grab()
+        frame = cam.grab(region=region) if region else cam.grab()
         if frame is None:  # no new screen update since last grab
             continue
+        if region is not None and last is not None and np.array_equal(frame, last):
+            continue  # region unchanged (the change was elsewhere on the desktop)
         stamps.append(time.perf_counter_ns())
-        frames.append(frame.copy())
+        stored = frame.copy()
+        frames.append(stored)
+        last = stored
         if cap <= 0:
             cap = max(1, int(ram_gb * 1e9 / frame.nbytes))
         if len(frames) >= cap:
@@ -194,6 +206,7 @@ def save_session(
     stamps: list[int],
     monitor: int,
     refresh_hz: float = 0.0,
+    region: tuple[int, int, int, int] | None = None,
     on_progress=None,
 ) -> None:
     frames_dir = session_dir / "frames"
@@ -222,6 +235,7 @@ def save_session(
         "frame_count": len(frames),
         "mode": "event",
         "refresh_hz": refresh_hz,  # display refresh rate, used as the analysis reference
+        "region": list(region) if region else None,  # captured rectangle, or null = full monitor
         "timestamps_ns": stamps,
     }
     (session_dir / "meta.json").write_text(json.dumps(meta))
@@ -239,12 +253,33 @@ def main() -> None:
                    help="display refresh rate (Hz) used as the analysis reference for "
                         "held/dropped frames; 'auto' = detect from the monitor (default), "
                         "or a number to override")
+    p.add_argument("--region", default=None,
+                   help="capture only this rectangle 'left,top,right,bottom' (monitor pixels) "
+                        "instead of the whole monitor")
+    p.add_argument("--select", action="store_true",
+                   help="drag-select the capture region on screen before the countdown")
     p.add_argument("--list", action="store_true", help="list monitors and exit")
     args = p.parse_args()
 
     if args.list:
         list_monitors()
         return
+
+    region = None
+    if args.select:
+        import region_select
+        region = region_select.select_region()
+        if region is None:
+            sys.exit("region selection cancelled")
+    elif args.region:
+        try:
+            region = tuple(int(v) for v in args.region.split(","))
+            if len(region) != 4:
+                raise ValueError
+        except ValueError:
+            sys.exit("--region must be 'left,top,right,bottom'")
+    if region:
+        print(f"capturing region {region[2] - region[0]}x{region[3] - region[1]} at ({region[0]},{region[1]})")
 
     if args.refresh == "auto":
         refresh_hz = monitor_refresh_hz(args.monitor) or 0.0
@@ -270,6 +305,7 @@ def main() -> None:
         args.monitor,
         args.seconds,
         args.max_frames,
+        region=region,
         on_progress=lambda n, t: print(f"\r{n} frames, {t:.1f}s elapsed", end="", flush=True),
     )
     print()
@@ -286,6 +322,7 @@ def main() -> None:
         stamps,
         args.monitor,
         refresh_hz=refresh_hz,
+        region=region,
         on_progress=lambda d, t: print(f"\rsaving frames {d}/{t}", end="", flush=True),
     )
     print()

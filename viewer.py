@@ -108,9 +108,12 @@ class Viewer:
         self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.canvas.bind("<Configure>", lambda e: self.render())
 
-        self.info = tk.Text(body, width=42, bg="#242424", fg="#ddd", relief=tk.FLAT,
+        right = tk.Frame(body, bg="#242424")
+        right.pack(side=tk.RIGHT, fill=tk.Y)
+        self._build_legend(right)  # pinned to the bottom of the right panel
+        self.info = tk.Text(right, width=42, bg="#242424", fg="#ddd", relief=tk.FLAT,
                             font=("Consolas", 10), state=tk.DISABLED, padx=10, pady=10)
-        self.info.pack(side=tk.RIGHT, fill=tk.Y)
+        self.info.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         self.timeline = tk.Canvas(root, height=90, bg="#161616", highlightthickness=0)
         self.timeline.pack(side=tk.BOTTOM, fill=tk.X)
@@ -138,6 +141,33 @@ class Viewer:
                       activeforeground="#fff")
         b.pack(side=tk.LEFT, padx=3, pady=4)
         return b
+
+    def _build_legend(self, parent):
+        """A key for the timeline bar colors: a swatch of each colour next to
+        what it means. Which entries apply depends on the session."""
+        s = self.metrics["summary"]
+        items = [(BAR_OK, "new game frame" if self.marker_found else "normal frame")]
+        if self.marker_found:
+            items.append((BAR_DIM, "repeat of same game frame"))
+        items.append((BAR_STALL, "held frame (≥ 1.5 refresh)"))
+        items.append((BAR_DUP, "identical repeat"))
+        if s.get("tears_enabled"):
+            items.append((TEAR_TICK, "tear (suspected)"))
+        items.append((CURSOR, "current frame"))
+
+        legend = tk.Frame(parent, bg="#242424", padx=10, pady=8)
+        legend.pack(side=tk.BOTTOM, fill=tk.X)
+        tk.Label(legend, text="timeline key", bg="#242424", fg="#888",
+                 font=("Consolas", 9, "bold")).pack(anchor=tk.W, pady=(0, 4))
+        for color, meaning in items:
+            row = tk.Frame(legend, bg="#242424")
+            row.pack(anchor=tk.W, pady=1)
+            swatch = tk.Frame(row, bg=color, width=13, height=13,
+                              highlightthickness=1, highlightbackground="#555")
+            swatch.pack(side=tk.LEFT)
+            swatch.pack_propagate(False)
+            tk.Label(row, text=meaning, bg="#242424", fg="#ccc",
+                     font=("Consolas", 9)).pack(side=tk.LEFT, padx=(8, 0))
 
     # ---- navigation ----
 
@@ -346,14 +376,9 @@ class Viewer:
 
         cx = (self.index + 0.5) * bar_w
         tl.create_line(cx, 0, cx, h, fill=CURSOR, width=1)
-        if dim_repeats:
-            desc = "green new game frame / dim = same game frame repeated"
-        else:
-            desc = "green ok / red held frame / gray repeat"
-            if self.metrics["summary"].get("tears_enabled"):
-                desc += " / magenta tear"
-        legend = f"frame time (max {max_delta:.1f} ms) - {desc}"
-        tl.create_text(6, graph_top - 8, anchor=tk.W, fill="#888", font=("Consolas", 8), text=legend)
+        # bar colours are explained by the "timeline key" in the right panel
+        tl.create_text(6, graph_top - 8, anchor=tk.W, fill="#888", font=("Consolas", 8),
+                       text=f"frame time (max {max_delta:.1f} ms)")
 
     def on_timeline_click(self, event):
         idx = int(event.x / max(1, self.timeline.winfo_width()) * self.n)

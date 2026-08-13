@@ -3,6 +3,9 @@
 Capture every frame your monitor presents and analyse them one-by-one for
 game-dev issues: stutter, dropped/held frames, frame-time spikes, and tearing.
 
+See [CHANGELOG.md](CHANGELOG.md) for release notes and [CONTRIBUTING.md](CONTRIBUTING.md)
+for the versioning, commit convention (Conventional Commits), and branching model.
+
 Capture uses the Windows Desktop Duplication API (via `bettercam`), which
 delivers a frame only when the screen actually updates — so what you record is
 exactly the sequence of unique images the monitor displayed, each with a

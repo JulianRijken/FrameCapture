@@ -22,6 +22,8 @@ import bettercam
 import cv2
 import numpy as np
 
+from version import __version__
+
 DEFAULT_RAM_GB = 4.0  # cap on raw frame buffer held in RAM during capture
 
 
@@ -255,6 +257,7 @@ def save_session(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version=f"frame-capture {__version__}")
     p.add_argument("--seconds", type=float, default=5.0, help="capture duration (default 5)")
     p.add_argument("--delay", type=float, default=3.0, help="countdown before capture starts (default 3)")
     p.add_argument("--monitor", type=int, default=0, help="monitor index (default 0)")

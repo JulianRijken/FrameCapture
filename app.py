@@ -23,6 +23,7 @@ import winsound
 
 import analysis
 import capture as capture_mod
+from version import __version__
 from viewer import Viewer
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -229,7 +230,7 @@ class App:
         self.busy = False
         self.item_paths: dict[str, Path] = {}
 
-        root.title("Frame Capture")
+        root.title(f"Frame Capture {__version__}")
         root.geometry("1000x560")
         root.configure(bg=BG)
         set_icon(root)
